@@ -40,6 +40,185 @@ if sys.platform == "win32":
 
 import pyvips
 
+import base64
+import os
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from PIL import Image
+import re
+import io
+
+
+def extract_svg_content(svg_path):
+    with open(svg_path, "r", encoding="utf-8", errors="ignore") as f:
+        return f.read()
+
+
+def svg_get_dimensions(driver):
+    width, height = driver.execute_script("""
+        const svg = document.querySelector('svg');
+        const bbox = svg.getBBox();
+
+        if (bbox.width > 0 && bbox.height > 0) {
+            return [bbox.width, bbox.height];
+        }
+
+        // fallback for SVGs using width/height="100%"
+        const vb = svg.viewBox.baseVal;
+        return [vb.width, vb.height];
+    """)
+
+    print(f"[INFO] SVG size: width={width}, height={height}")
+    return int(width), int(height)
+
+
+
+def svg_to_jpg_full(svg_path, jpg_path):
+    svg_data = extract_svg_content(svg_path)
+
+
+    # Configure Chrome
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--disable-gpu")
+
+    driver = webdriver.Chrome(options=options)
+    driver.get("file://" + os.path.abspath(svg_path))
+
+    # -------------------------------------
+    # FIRST: Maximize window (safe)
+    # -------------------------------------
+    try:
+        driver.maximize_window()
+    except:
+        # Some headless Chrome versions ignore maximize — safe fallback
+        pass
+
+    # -------------------------------------
+    # Compute exact SVG size
+    # -------------------------------------
+    width, height = svg_get_dimensions(driver)
+
+    # -------------------------------------
+    # Resize viewport to EXACT SVG size
+    # Avoid scrollbars → add 50px bottom margin
+    # -------------------------------------
+    driver.set_window_size(width*1.1, height*1.15)
+
+    # Screenshot the entire SVG
+    png_bytes = driver.get_screenshot_as_png()
+    driver.quit()
+
+    # Convert PNG → JPG
+    img = Image.open(io.BytesIO(png_bytes))
+
+    # Auto-crop to remove left/top blank margins
+    img = img.crop(img.getbbox())
+
+    img.convert("RGB").save(jpg_path, "JPEG", quality=95)
+    print(f"[DONE] Saved → {jpg_path}")
+
+from multiprocessing import Pool, cpu_count
+import os, sys, json
+import pyvips
+from pdf2image import convert_from_path
+from pathlib import Path
+
+def convert_single_image(params):
+    image_name, base_dir = params
+    original_path = f"{base_dir}/{image_name}"
+
+    if not os.path.exists(original_path):
+        return f"SKIP (missing): {image_name}"
+
+
+    # -------------------------- SVG → JPG via Selenium --------------------------
+    if image_name.lower().endswith(".svg"):
+        try:
+            new_jpg = image_name[:-4] + ".jpg"   # works for .svg and .SVG
+            svg_to_jpg_full(original_path, f"{base_dir}/{new_jpg}")
+            return f"SVG OK: {image_name}"
+        except Exception as exc:
+            return f"SVG FAIL: {image_name} → {exc}"
+        
+    # -------------------------- JPG → already OK --------------------------
+    if image_name.lower().endswith(".jpg"):
+        return f"JPG skip: {image_name}"
+
+        
+    # -------------------------- PREP PDF PATH --------------------------
+    pdf_path = os.path.join(
+        base_dir,
+        image_name.replace(".gif", ".pdf")
+                  .replace(".svg", ".pdf")
+                  .replace(".png", ".pdf")
+                  .replace(".jpg", ".pdf")
+    )
+
+    # -------------------------- CASE A: PDF exists → convert to JPG --------------------------
+    if os.path.exists(pdf_path):
+        try:
+            new_image = (
+                image_name.replace(".gif", ".jpg")
+                          .replace(".svg", ".jpg")
+                          .replace(".pdf", ".jpg")
+            )
+
+            if sys.platform == "win32":
+                images = convert_from_path(
+                    pdf_path,
+                    dpi=400,
+                    fmt="jpeg",
+                    jpegopt={"quality": 95}
+                )
+            else:
+                images = convert_from_path(pdf_path, dpi=300, last_page=10)
+
+            # Combine PDF pages → final file
+            out_file = f"{base_dir}/{new_image}"
+            images[0].save(out_file, "JPEG")
+            return f"PDF OK: {image_name}"
+
+        except Exception as exc:
+            return f"PDF FAIL: {image_name} → {exc}"
+
+    # -------------------------- CASE B: PNG/GIF direct processing via PyVips --------------------------
+    try:
+        new_image = image_name.replace(".gif", ".jpg") \
+                              .replace(".png", ".jpg")
+
+        image = pyvips.Image.new_from_file(original_path)
+
+        # Fix transparency
+        if image.bands == 4:
+            image = image.flatten(background=[255, 255, 255])
+        elif image.bands == 2:
+            image = image.flatten(background=255)
+
+        # Resize
+        max_w, max_h = 800, 1000
+        scale = min(
+            1.0,
+            max_w / image.width if image.width > max_w else 1.0,
+            max_h / image.height if image.height > max_h else 1.0,
+        )
+
+        if scale < 1.0:
+            image = image.resize(scale, kernel="lanczos3")
+
+        # Center onto white canvas
+        out_w, out_h = max_w, max_h
+        left = int((out_w - image.width) / 2)
+        top = int((out_h - image.height) / 2)
+        image = image.embed(left, top, out_w, out_h, background=[255, 255, 255])
+
+        # Save as JPG
+        image.write_to_file(f"{base_dir}/{new_image}", Q=95, strip=True)
+        return f"PNG/GIF OK: {image_name}"
+
+    except Exception as exc:
+        return f"PNG/GIF FAIL: {image_name} → {exc}"
+
 
 class GaleAutomation:
     old_ids = []
@@ -147,7 +326,7 @@ class GaleAutomation:
         self.wait_for_element_and_click((By.TAG_NAME, "button"))
 
         time.sleep(3)
-
+    
         self.access_token = self.driver.execute_script(
             "return window.sessionStorage.getItem('accesstoken')"
         )
@@ -285,7 +464,7 @@ class GaleAutomation:
         for parentTocId in tqdm(
             self.children_toc_id[last_finished_index : len(self.children_toc_id)]
         ):
-            time.sleep(1)
+            time.sleep(0.8)
 
             children_toc_data = None
             response = self.session.get(
@@ -385,7 +564,9 @@ class GaleAutomation:
         articles_for_download = []
 
         for parent_article_id, articles in self.articles.items():
+            # print(parent_article_id)
             for article_id in articles.keys():
+                # print(article_id)
                 articles_for_download.append(
                     {
                         "bvid": self.base_vehicle_id,
@@ -407,6 +588,9 @@ class GaleAutomation:
             if response.status_code == 200:
                 content_data = response.json()
             else:
+                print(article)
+                print(response.status_code)
+                print(str(response.text))
                 self.logger.error(
                     "Failed to get article content"
                     # article=article,
@@ -416,7 +600,8 @@ class GaleAutomation:
                 return
 
             if content_data:
-                time.sleep(1)
+                # print(content_data)
+                time.sleep(0.8)
 
                 conversion = JsonToHtmlConverter(
                     content_data,
@@ -456,6 +641,7 @@ class GaleAutomation:
                 # self.logger.info("...............Waiting...............")
         return True
 
+
     def convert_array_of_images(self, images, file_name):
         total_height = sum(img.height for img in images)
         max_width = max(img.width for img in images)
@@ -492,113 +678,59 @@ class GaleAutomation:
         # canvas.paste(image, (left, top))
 
         # 4) save as JPEG
-        image.save(file_name, "JPEG", quality=85)
+        image.save(
+            file_name,
+            "JPEG",
+            quality=95,        # higher quality
+            subsampling=0,     # prevents chroma blur
+            optimize=True
+        )
 
     def download_and_convert_images(self, redownload=True):
+        # ----------------------------------------------------
+        # LOAD IMAGE LIST
+        # ----------------------------------------------------
         with open(f"{self.main_directory}-found_images.json", "r", encoding="utf-8") as f:
             manual_images = json.load(f)
 
         base_dir = f"{self.make}-{self.model}-{self.year}"
-        self.logger.info(
-            "Found %s inside the manual pages.", len(list(manual_images.values()))
-        )
+        os.makedirs(base_dir, exist_ok=True)
 
-        for image_name, image_url in tqdm(manual_images.items()):
-            if not redownload and os.path.exists(f"{base_dir}/{image_name}"):
-                continue
-            
-            if any(ext for ext in (".mp4",) if ext in image_name):
-                continue  # no need to download videos
+        self.logger.info("Found %s images", len(manual_images))
 
-            svg = self.session.get(image_url, stream=True)
-            with open(f"{base_dir}/{image_name}", mode="wb") as f:
-                f.write(svg.content)
+        # ====================================================
+        #  PHASE 1 — DOWNLOAD ALL IMAGES
+        # # ====================================================
+        # for image_name, image_url in tqdm(manual_images.items(), desc="Downloading"):
+        #     target_path = f"{base_dir}/{image_name}"
 
-            if ".jpg" in image_name:
-                continue  # no need to convert jpg
-            
-            image_path_clean = os.path.join(
-                base_dir,
-                image_name.replace(".gif", ".pdf", 1).replace(".svg", ".pdf", 1).replace(".png", ".pdf", 1).replace(".jpg", ".pdf", 1),
-            )
-            
-            if os.path.exists(image_path_clean):
-                try:
-                    new_image = (
-                        image_name.replace(".gif", ".jpg", 1)
-                        .replace(".svg", ".jpg", 1)
-                        .replace(".pdf", ".jpg", 1)
-                    )
-                    
-                    max_page = 10
-                    pdf_path = Path(image_path_clean)
-                    
-                    if sys.platform == "win32":
-                        images = convert_from_path(
-                            pdf_path,
-                            dpi=300,
-                            poppler_path=self.poppler_path,
-                            last_page=max_page)
-                    else:
-                        images = convert_from_path(
-                            pdf_path,
-                            dpi=300,
-                            last_page=max_page
-                        )
-                    self.convert_array_of_images(images, f"{base_dir}/{new_image}")
-                except Exception as exc:
-                    self.logger.info(
-                        "Had to skip %s, failed to convert it to PDF->PNG, %s", image_name, exc
-                    )
-            else:
-                new_image = (
-                    image_name.replace(".gif", ".jpg", 1)
-                    .replace(".svg", ".jpg", 1)
-                    .replace(".png", ".jpg", 1)
-                )
+        #     # Skip if already exists
+        #     if not redownload and os.path.exists(target_path):
+        #         continue
 
-                try:
-                    if ".gif" in image_name or ".png" in image_name:
-                        image = pyvips.Image.new_from_file(f"{base_dir}/{image_name}")
-                    else:
-                        image = pyvips.Image.new_from_file(
-                            f"{base_dir}/{image_name}", dpi=300
-                        )
+        #     if image_name.endswith(".mp4"):
+        #         continue
 
-                    if ".png" in image_name or ".svg" in image_name:
-                        if image.bands == 4:
-                            # There is an alpha channel, flatten it against a white background
-                            image = image.flatten(background=[255, 255, 255])
-                        elif image.bands == 2:
-                            # There is a single-channel image with alpha, flatten it
-                            image = image.flatten(background=255)
+        #     try:
+        #         r = self.session.get(image_url, stream=True)
+        #         with open(target_path, "wb") as f:
+        #             f.write(r.content)
+        #     except Exception as exc:
+        #         self.logger.info("Failed download %s → %s", image_name, exc)
 
-                     # Calculate scale factor (never upscale)
-                    if ".svg" not in image_name or '.pdf' not in image_name:
-                        max_w=800
-                        max_h=1000
+        # ====================================================
+        #  PHASE 2 — MULTIPROCESSING CONVERSION
+        # ====================================================
+        to_convert = [(image_name, base_dir) for image_name in manual_images.keys()]
 
-                        scale = min(1.0,
-                                    max_w / image.width if image.width  > max_w else 1.0,
-                                    max_h / image.height if image.height > max_h else 1.0)
+        workers = max(cpu_count() - 1, 1)
+        self.logger.info("Starting multiprocessing conversion with %s workers", workers)
 
-                        # Resize
-                        if scale < 1.0:
-                            image = image.resize(scale)
-
-                        if ".gif" not in image_name:
-                            # Center the image on a white 300×400 canvas
-                            out_w, out_h = max_w, max_h
-                            left = int((out_w  - image.width)  / 2)
-                            top  = int((out_h  - image.height) / 2)
-                            image = image.embed(left, top, out_w, out_h, background=[255, 255, 255])
-
-                    # Write JPEG at decent quality
-                    image.write_to_file(f"{base_dir}/{new_image}", Q=85)      
-                except Exception:
-                    self.logger.info(
-                        "Had to skip %s, failed to convert it to SVG/GIF->PNG", image_name
-                    )
+        with Pool(processes=workers) as pool:
+            for result in tqdm(pool.imap_unordered(convert_single_image, to_convert),
+                            total=len(to_convert),
+                            desc="Converting"):
+                self.logger.info(result)
 
     def find_empty_children(self, json_data):
         empty_children = []
@@ -732,63 +864,65 @@ class GaleAutomation:
         return html
 
 
-# if __name__ == "__main__":
-#     logging.basicConfig(level=logging.INFO)
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
 
-#     login_url = os.environ.get("LOGIN_URL")
-#     toc_url = os.environ.get("TOC_URL")
-#     password = os.environ.get("PASSWORD")
-#     year = os.environ.get("YEAR")
-#     make = os.environ.get("MAKE")
-#     model = os.environ.get("MODEL")
+    login_url = os.environ.get("LOGIN_URL")
+    toc_url = os.environ.get("TOC_URL")
+    password = os.environ.get("PASSWORD")
+    year = os.environ.get("YEAR")
+    make = os.environ.get("MAKE")
+    model = os.environ.get("MODEL")
 
-#     gale_automation = GaleAutomation(login_url, password, year, make, model, toc_url)
+    gale_automation = GaleAutomation(login_url, password, year, make, model, toc_url)
 
-#     # browser operations
-#     gale_automation.login()
-#     gale_automation.set_selectors()
+    # # browser operations
+    gale_automation.login()
+    gale_automation.set_selectors()
 
-#     #download initial JSON ToC
-#     gale_automation.download_toc_json()
+    # #download initial JSON ToC
+    gale_automation.download_toc_json()
     
-#     if not os.path.exists("articles_json_data.json"):
-#         gale_automation.find_all_articles(gale_automation.manual_toc)
+    if not os.path.exists("articles_json_data.json"):
+        gale_automation.find_all_articles(gale_automation.manual_toc)
 
-#         if os.path.exists("current_crawled_index.txt"):
-#             if os.path.exists("articles_json_data_temp.json"):
-#                 with open("articles_json_data_temp.json", "r", encoding="utf-8") as f:
-#                     gale_automation.articles = json.load(f)
+        if os.path.exists("current_crawled_index.txt"):
+            if os.path.exists("articles_json_data_temp.json"):
+                with open("articles_json_data_temp.json", "r", encoding="utf-8") as f:
+                    gale_automation.articles = json.load(f)
 
-#             with open("current_crawled_index.txt", mode="r", encoding="utf-8") as f:
-#                 last_finished_index = f.read().strip()
-#                 last_finished_index = (
-#                     int(last_finished_index)
-#                     if last_finished_index and isinstance(last_finished_index, str)
-#                     else 0
-#                 )
-#         else:
-#             last_finished_index = 0
+            with open("current_crawled_index.txt", mode="r", encoding="utf-8") as f:
+                last_finished_index = f.read().strip()
+                laconvert_array_of_imagesst_finished_index = (
+                    int(last_finished_index)
+                    if last_finished_index and isinstance(last_finished_index, str)
+                    else 0
+                )
+        else:
+            last_finished_index = 0
 
-#         gale_automation.generate_children_toc_html(
-#             last_finished_index=last_finished_index
-#         )
+        gale_automation.generate_children_toc_html(
+            last_finished_index=last_finished_index
+        )
 
-#         with open("articles_json_data_temp.json", "w", encoding="utf-8") as f:
-#             json.dump(gale_automation.articles, f)
+        with open("articles_json_data_temp.json", "w", encoding="utf-8") as f:
+            json.dump(gale_automation.articles, f)
     
-#     if os.path.exists("articles_json_data.json"):
-#         with open("articles_json_data.json", "r", encoding="utf-8") as f:
-#             gale_automation.articles = json.load(f)
+    if os.path.exists("articles_json_data.json"):
+        with open("articles_json_data.json", "r", encoding="utf-8") as f:
+            gale_automation.articles = json.load(f)
+        # try:
+        #     finished_aritcle_download=gale_automation.generate_article_content()
+        # except Exception as e:
+        #     print(e)
+        # if finished_aritcle_download:
+            # gale_automation.generate_index_page(gale_automation.manual_toc)
+            # gale_automation.fix_broken_links()
+            # gale_automation.handle_broken_hyperlinks()
+        gale_automation.download_and_convert_images()
 
-#         finished_aritcle_download=gale_automation.generate_article_content()
-#         if finished_aritcle_download:
-#             gale_automation.generate_index_page(gale_automation.manual_toc)
-#             gale_automation.fix_broken_links()
-#             gale_automation.handle_broken_hyperlinks()
-#             gale_automation.download_and_convert_images()
+            # os.remove("initial_toc_json_data.json")
+            # os.remove("articles_json_data.json")
+            # os.remove(f"{make}-{model}-{year}-found_images.json")
 
-#             # os.remove("initial_toc_json_data.json")
-#             # os.remove("articles_json_data.json")
-#             # os.remove(f"{make}-{model}-{year}-found_images.json")
-
-#             print("All process completed successfully!")
+        print("All process completed successfully!")
